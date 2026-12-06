@@ -64,7 +64,10 @@ func generateCompanionEphemeralKey() (ephemeralKeyPair *keys.KeyPair, ephemeralK
 	encodedLinkingCode = linkingBase32.EncodeToString(linkingCode)
 	linkCodeKey := pbkdf2.Key([]byte(encodedLinkingCode), salt, 2<<16, 32, sha256.New)
 	linkCipherBlock, _ := aes.NewCipher(linkCodeKey)
-	encryptedPubkey := ephemeralKeyPair.Pub[:]
+	// XOR into a copy: keying the stream in place would overwrite keyPair.Pub
+	// with its own ciphertext, leaving the cached pair internally inconsistent.
+	encryptedPubkey := make([]byte, 32)
+	copy(encryptedPubkey, ephemeralKeyPair.Pub[:])
 	cipher.NewCTR(linkCipherBlock, iv).XORKeyStream(encryptedPubkey, encryptedPubkey)
 	ephemeralKey = make([]byte, 80)
 	copy(ephemeralKey[0:32], salt)
@@ -118,6 +121,10 @@ func (cli *Client) PairPhone(ctx context.Context, phone string, showPushNotifica
 				{Tag: "companion_server_auth_key_pub", Content: cli.Store.NoiseKey.Pub[:]},
 				{Tag: "companion_platform_id", Content: string(clientType)},
 				{Tag: "companion_platform_display", Content: clientDisplayName},
+				// The phone never folds this nonce into a derivation (Baileys
+				// sends it but never reads it back), so the stock single zero
+				// byte is kept rather than inventing a value that would only
+				// add an unverified variable to the pairing handshake.
 				{Tag: "link_code_pairing_nonce", Content: []byte{0}},
 			},
 		}},

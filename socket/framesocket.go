@@ -24,12 +24,18 @@ type FrameSocket struct {
 	cancelCtx context.Context
 	cancel    context.CancelFunc
 	conn      atomic.Pointer[websocket.Conn]
+	tcpConn   atomic.Pointer[tcpCarrier]
 	log       waLog.Logger
 	lock      sync.Mutex
 
 	URL         string
 	HTTPHeaders http.Header
 	HTTPClient  *http.Client
+
+	// TCPAddress and TCPProxy switch the carrier from a websocket to a raw TCP
+	// connection. Empty TCPAddress keeps the stock web websocket behaviour.
+	TCPAddress string
+	TCPProxy   string
 
 	Frames chan []byte
 	Header []byte
@@ -60,12 +66,23 @@ func NewFrameSocket(log waLog.Logger, client *http.Client) *FrameSocket {
 }
 
 func (fs *FrameSocket) IsConnected() bool {
-	return fs.conn.Load() != nil
+	return fs.conn.Load() != nil || fs.tcpConn.Load() != nil
 }
 
 func (fs *FrameSocket) Close(code websocket.StatusCode) {
 	fs.lock.Lock()
 	defer fs.lock.Unlock()
+
+	if carrier := fs.tcpConn.Swap(nil); carrier != nil {
+		fs.closed.Store(true)
+		_ = carrier.conn.Close()
+		fs.cancel()
+		fs.cancel = nil
+		if onDisconnect := fs.onDisconnect.Swap(nil); onDisconnect != nil {
+			go (*onDisconnect)(fs.parentCtx, code == 0)
+		}
+		return
+	}
 
 	conn := fs.conn.Swap(nil)
 	if conn == nil {
@@ -100,6 +117,10 @@ func (fs *FrameSocket) Connect(ctx context.Context) error {
 	fs.parentCtx = ctx
 	fs.cancelCtx, fs.cancel = context.WithCancel(ctx)
 
+	if fs.TCPAddress != "" {
+		return fs.connectTCP(ctx)
+	}
+
 	fs.log.Debugf("Dialing %s", fs.URL)
 	conn, resp, err := websocket.Dial(ctx, fs.URL, fs.makeDialOptions())
 	if err != nil {
@@ -122,8 +143,9 @@ func (fs *FrameSocket) Context() context.Context {
 }
 
 func (fs *FrameSocket) SendFrame(data []byte) error {
+	carrier := fs.tcpConn.Load()
 	conn := fs.conn.Load()
-	if conn == nil {
+	if carrier == nil && conn == nil {
 		return ErrSocketClosed
 	}
 	dataLength := len(data)
@@ -150,6 +172,9 @@ func (fs *FrameSocket) SendFrame(data []byte) error {
 	// Copy actual frame data
 	copy(wholeFrame[headerLength+FrameLengthSize:], data)
 
+	if carrier != nil {
+		return writeAll(carrier.conn, wholeFrame)
+	}
 	return conn.Write(fs.cancelCtx, websocket.MessageBinary, wholeFrame)
 }
 

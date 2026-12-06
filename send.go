@@ -943,10 +943,40 @@ func getTypeFromMessage(msg *waE2E.Message) string {
 		return getTypeFromMessage(msg.EphemeralMessage.Message)
 	case msg.DocumentWithCaptionMessage != nil:
 		return getTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
+	case msg.AssociatedChildMessage != nil && msg.AssociatedChildMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.AssociatedChildMessage.GetMessage())
+	case msg.AudioStickerMessage != nil && msg.AudioStickerMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.AudioStickerMessage.GetMessage())
+	case msg.PollCreationOptionImageMessage != nil && msg.PollCreationOptionImageMessage.GetMessage() != nil:
+		// Photo-poll option images ride a FutureProof wrapper; without unwrapping
+		// they go out as type=text and clients never attach them to the poll.
+		return getTypeFromMessage(msg.PollCreationOptionImageMessage.GetMessage())
+	case msg.EventCoverImage != nil && msg.EventCoverImage.GetMessage() != nil:
+		return getTypeFromMessage(msg.EventCoverImage.GetMessage())
+	case msg.GroupStatusMessage != nil && msg.GroupStatusMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.GroupStatusMessage.GetMessage())
+	case msg.GroupStatusMessageV2 != nil && msg.GroupStatusMessageV2.GetMessage() != nil:
+		return getTypeFromMessage(msg.GroupStatusMessageV2.GetMessage())
+	case msg.BotForwardedMessage != nil && msg.BotForwardedMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.BotForwardedMessage.GetMessage())
+	case msg.GroupMentionedMessage != nil && msg.GroupMentionedMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.GroupMentionedMessage.GetMessage())
+	case msg.BotInvokeMessage != nil && msg.BotInvokeMessage.GetMessage() != nil:
+		return getTypeFromMessage(msg.BotInvokeMessage.GetMessage())
 	case msg.ReactionMessage != nil, msg.EncReactionMessage != nil:
 		return "reaction"
-	case msg.PollCreationMessage != nil, msg.PollUpdateMessage != nil:
+	case msg.PollCreationMessage != nil, msg.PollCreationMessageV2 != nil,
+		msg.PollCreationMessageV3 != nil, msg.PollCreationMessageV4 != nil,
+		msg.PollCreationMessageV5 != nil, msg.PollCreationMessageV6 != nil,
+		msg.PollUpdateMessage != nil, msg.PollResultSnapshotMessage != nil,
+		msg.PollResultSnapshotMessageV3 != nil:
 		return "poll"
+	case msg.EventMessage != nil, msg.EncEventResponseMessage != nil:
+		return "event"
+	case msg.StickerPackMessage != nil:
+		// Packs are media with mediatype sticker_pack (Baileys #1561, wacore
+		// classify.rs); without this they go out as type=text, unplayable.
+		return "media"
 	case getMediaTypeFromMessage(msg) != "":
 		return "media"
 	case msg.Conversation != nil, msg.ExtendedTextMessage != nil, msg.ProtocolMessage != nil:
@@ -970,12 +1000,32 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 		return getMediaTypeFromMessage(msg.EphemeralMessage.Message)
 	case msg.DocumentWithCaptionMessage != nil:
 		return getMediaTypeFromMessage(msg.DocumentWithCaptionMessage.Message)
+	case msg.AssociatedChildMessage != nil && msg.AssociatedChildMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.AssociatedChildMessage.GetMessage())
+	case msg.AudioStickerMessage != nil && msg.AudioStickerMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.AudioStickerMessage.GetMessage())
+	case msg.PollCreationOptionImageMessage != nil && msg.PollCreationOptionImageMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.PollCreationOptionImageMessage.GetMessage())
+	case msg.EventCoverImage != nil && msg.EventCoverImage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.EventCoverImage.GetMessage())
+	case msg.GroupStatusMessage != nil && msg.GroupStatusMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.GroupStatusMessage.GetMessage())
+	case msg.GroupStatusMessageV2 != nil && msg.GroupStatusMessageV2.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.GroupStatusMessageV2.GetMessage())
+	case msg.BotForwardedMessage != nil && msg.BotForwardedMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.BotForwardedMessage.GetMessage())
+	case msg.GroupMentionedMessage != nil && msg.GroupMentionedMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.GroupMentionedMessage.GetMessage())
+	case msg.BotInvokeMessage != nil && msg.BotInvokeMessage.GetMessage() != nil:
+		return getMediaTypeFromMessage(msg.BotInvokeMessage.GetMessage())
 	case msg.ExtendedTextMessage != nil && msg.ExtendedTextMessage.Title != nil:
 		return "url"
 	case msg.ImageMessage != nil:
 		return "image"
 	case msg.StickerMessage != nil:
 		return "sticker"
+	case msg.StickerPackMessage != nil:
+		return "sticker_pack"
 	case msg.DocumentMessage != nil:
 		return "document"
 	case msg.AudioMessage != nil:
@@ -1006,6 +1056,20 @@ func getMediaTypeFromMessage(msg *waE2E.Message) string {
 		return "product"
 	case msg.InteractiveResponseMessage != nil:
 		return "native_flow_response"
+	case msg.AlbumMessage != nil:
+		// Album containers are media with mediatype=collection; items follow as
+		// separate messages associated by MEDIA_ALBUM (WAWebSendHdImagePair).
+		return "collection"
+	case msg.LiveLocationMessage != nil:
+		return "livelocation"
+	case msg.LocationMessage != nil:
+		return "location"
+	case msg.PtvMessage != nil:
+		return "ptv"
+	case msg.ProtocolMessage != nil && msg.ProtocolMessage.GetType() == waE2E.ProtocolMessage_CHAT_THEME_SETTING:
+		// Chat theme messages must travel as media-type payloads with the
+		// mediatype attr set, mirroring what the official clients send.
+		return "chat_theme"
 	default:
 		return ""
 	}
@@ -1145,7 +1209,20 @@ func (cli *Client) getMessageContent(
 	includeIdentity bool,
 	extraParams nodeExtraParams,
 ) []waBinary.Node {
-	content := []waBinary.Node{baseNode}
+	var content []waBinary.Node
+	// Message associations (sticker reactions and friends) travel as a
+	// stanza-level meta node that PRECEDES the payload it names — official
+	// clients emit it before the encrypted content, so mirrors must too.
+	if assoc := message.GetMessageContextInfo().GetMessageAssociation(); assoc != nil {
+		switch assoc.GetAssociationType() {
+		case waE2E.MessageAssociation_STICKER_ANNOTATION:
+			content = append(content, waBinary.Node{
+				Tag:   "meta",
+				Attrs: waBinary.Attrs{"message_association_type": "sticker_annotation"},
+			})
+		}
+	}
+	content = append(content, baseNode)
 	if includeIdentity {
 		content = append(content, cli.makeDeviceIdentityNode())
 	}

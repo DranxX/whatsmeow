@@ -79,7 +79,22 @@ type Client struct {
 	EnableAutoReconnect   bool
 	InitialAutoReconnect  bool
 	LastSuccessfulConnect time.Time
-	AutoReconnectErrors   int
+
+	// MobileTransport switches Connect from the web websocket to the raw TCP
+	// carrier used by primary mobile sessions. It only changes the transport;
+	// the ClientPayload still comes from GetClientPayload or Store, so callers
+	// must provide primary credentials and a mobile payload themselves.
+	MobileTransport bool
+	// MobileAddress defaults to g.whatsapp.net:443 when empty.
+	MobileAddress string
+	// MobileProxy is an optional HTTP CONNECT proxy in host:port form.
+	MobileProxy string
+	// ServerStaticKey is the cached Noise static key of a registered primary
+	// session. A non-zero value makes Connect use the IK resume handshake
+	// instead of XX. It is deliberately not persisted by whatsmeow: primary
+	// credentials come from outside the companion store.
+	ServerStaticKey     [32]byte
+	AutoReconnectErrors int
 	// AutoReconnectHook is called when auto-reconnection fails. If the function returns false,
 	// the client will not attempt to reconnect. The number of retries can be read from AutoReconnectErrors.
 	AutoReconnectHook func(error) bool
@@ -592,22 +607,35 @@ func (cli *Client) unlockedConnect(ctx context.Context) error {
 	if cli.Store.ID == nil {
 		client = cli.preLoginHTTP
 	}
-	fs := socket.NewFrameSocket(cli.Log.Sub("Socket"), client)
-	if userAgent := cli.getUserAgent(); userAgent != "" {
-		fs.HTTPHeaders.Set("User-Agent", userAgent)
-	}
-	if cli.MessengerConfig != nil {
-		fs.URL = cli.MessengerConfig.WebsocketURL
-		fs.HTTPHeaders.Set("Origin", cli.MessengerConfig.BaseURL)
+	var fs *socket.FrameSocket
+	if cli.MobileTransport {
+		fs = socket.NewTCPFrameSocket(cli.Log.Sub("Socket"), cli.MobileAddress, cli.MobileProxy)
+	} else {
+		fs = socket.NewFrameSocket(cli.Log.Sub("Socket"), client)
+		if userAgent := cli.getUserAgent(); userAgent != "" {
+			fs.HTTPHeaders.Set("User-Agent", userAgent)
+		}
+		if cli.MessengerConfig != nil {
+			fs.URL = cli.MessengerConfig.WebsocketURL
+			fs.HTTPHeaders.Set("Origin", cli.MessengerConfig.BaseURL)
+		}
+		maps.Copy(fs.HTTPHeaders, cli.WebSocketHeaders)
 	}
 	var queue chan *waBinary.Node
-	maps.Copy(fs.HTTPHeaders, cli.WebSocketHeaders)
 	if err := fs.Connect(ctx); err != nil {
 		fs.Close(0)
 		return err
-	} else if queue, err = cli.doHandshake(fs, *keys.NewKeyPair()); err != nil {
+	}
+	ephemeralKP := *keys.NewKeyPair()
+	var handshakeErr error
+	if cli.MobileTransport && cli.ServerStaticKey != [32]byte{} {
+		queue, handshakeErr = cli.doIKHandshake(fs, ephemeralKP, cli.ServerStaticKey)
+	} else {
+		queue, handshakeErr = cli.doHandshake(fs, ephemeralKP)
+	}
+	if handshakeErr != nil {
 		fs.Close(0)
-		return fmt.Errorf("noise handshake failed: %w", err)
+		return fmt.Errorf("noise handshake failed: %w", handshakeErr)
 	}
 	closeWait := make(chan struct{})
 	cli.handlerQueueWait = closeWait

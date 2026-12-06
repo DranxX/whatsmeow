@@ -121,6 +121,72 @@ var BaseClientPayload = &waWa6.ClientPayload{
 	ConnectReason: waWa6.ClientPayload_USER_ACTIVATED.Enum(),
 }
 
+// UseAndroidClient switches the registration/login payload and DeviceProps to
+// an Android phone companion, mirroring Baileys' android browser preset.
+//
+// The phone treats view-once media as a mobile-only capability, so a session
+// that identifies as a browser never receives it. Advertising ANDROID here is
+// what makes the server deliver view-once messages to this client.
+//
+// The device class is recorded when the companion is linked, so this must be
+// applied before the initial link and the auth state must be fresh: changing
+// the payload on an already-linked web companion does not make WhatsApp send
+// view-once media. Pairing code cannot create an Android companion; use QR.
+func UseAndroidClient() {
+	ua := BaseClientPayload.UserAgent
+	ua.Platform = waWa6.ClientPayload_UserAgent_ANDROID.Enum()
+	// Android companions do not send web info; leaving it in marks the client
+	// as a browser and keeps view-once media stripped.
+	BaseClientPayload.WebInfo = nil
+	DeviceProps.PlatformType = waCompanionReg.DeviceProps_ANDROID_PHONE.Enum()
+	// Baileys' android preset is `[browser, 'Android', '']`, and companion.os is
+	// taken from element 0 — so the OS string it actually sends is the browser
+	// name. Mirror it rather than inventing "Android".
+	DeviceProps.Os = new("Chrome")
+}
+
+// UseSMBAndroidClient registers a phone-class companion for a WhatsApp
+// Business account. On Business, advertising plain ANDROID makes the phone
+// refuse the link with "You can only link to another WhatsApp Business app";
+// SMB_ANDROID (10) is the enum that account class accepts.
+//
+// All three parts are required together (Baileys #2782):
+//   - UserAgent.platform = SMB_ANDROID
+//   - WebInfo present — omitting it is one way Business registration fails
+//   - companion_platform_id = CHROME (1) in the link stanza — ANDROID_PHONE (16)
+//     there makes the server time out (Baileys #2393)
+//
+// DeviceProps.platformType deliberately stays CHROME. The handshake is the
+// web protocol (WA\x06\x03); claiming a primary Android phone there without
+// TEE attestation makes the app reject the QR with "use the official WhatsApp
+// Web". The working neoxr/baileys flow overrides only the UserAgent enum and
+// leaves the browser string — and therefore DeviceProps — web-class.
+func UseSMBAndroidClient() {
+	BaseClientPayload.UserAgent.Platform = waWa6.ClientPayload_UserAgent_SMB_ANDROID.Enum()
+	if BaseClientPayload.WebInfo == nil {
+		BaseClientPayload.WebInfo = &waWa6.ClientPayload_WebInfo{
+			WebSubPlatform: waWa6.ClientPayload_WebInfo_WEB_BROWSER.Enum(),
+		}
+	}
+	DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+	DeviceProps.Os = new("Chrome")
+}
+
+// UseWebCompanion restores the stock web-companion registration (UserAgent
+// platform WEB, WebInfo present, DeviceProps CHROME). This is the shape the QR
+// and passkey flows use, and the fallback for pairing codes if the server
+// rejects the Android companion type on this account.
+func UseWebCompanion() {
+	BaseClientPayload.UserAgent.Platform = waWa6.ClientPayload_UserAgent_WEB.Enum()
+	if BaseClientPayload.WebInfo == nil {
+		BaseClientPayload.WebInfo = &waWa6.ClientPayload_WebInfo{
+			WebSubPlatform: waWa6.ClientPayload_WebInfo_WEB_BROWSER.Enum(),
+		}
+	}
+	DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
+	DeviceProps.Os = new("whatsmeow")
+}
+
 var DeviceProps = &waCompanionReg.DeviceProps{
 	Os: new("whatsmeow"),
 	Version: &waCompanionReg.DeviceProps_AppVersion{
